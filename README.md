@@ -1,10 +1,10 @@
-# BBR v3 优化脚本 - Ultimate Edition v5.4.22
+# BBR v3 优化脚本 - Ultimate Edition v5.4.23
 
 **XanMod 内核 + BBR v3 + 全方位 VPS 管理工具集**
 
 一键安装 XanMod 内核，启用 BBR v3 拥塞控制，集成 33 项实用功能，优化你的 VPS 服务器。
 
-> **最新版本 v5.4.22**：纯 IPv6 机器上一键优化不再禁用 IPv6、Realm 修复保留原监听；cloudflared 和 Caddy 安装先在临时位置验证能运行再替换，Caddy 支持 ARM64。
+> **最新版本 v5.4.23**：虚拟内存管理新增「删除虚拟内存」，小硬盘机器可以释放 /swapfile 占的空间。
 
 ---
 
@@ -121,7 +121,7 @@ chmod +x net-tcp-tune.sh
 |  7   | 设置 IPv4/IPv6 优先级 | 解决 Google 验证码跳验证等问题 |
 |  8   | IPv6 管理             | 临时/永久禁用或恢复 IPv6       |
 |  9   | 设置临时 SOCKS5 代理  | 终端临时走代理，支持认证       |
-|  10  | 虚拟内存管理          | 智能计算并添加 Swap，防止 OOM  |
+|  10  | 虚拟内存管理          | 添加或删除 Swap，防止 OOM      |
 |  11  | 查看系统详细状态      | CPU/内存/磁盘/网络/内核信息    |
 
 ### 代理部署

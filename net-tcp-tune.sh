@@ -8,14 +8,14 @@
 # 1. 正式版本迭代时修改 SCRIPT_VERSION，并更新版本备注（保留最新5条）
 # 2. 临时热修/不发版时只修改 SCRIPT_LAST_UPDATE，用于快速识别脚本是否已更新
 #=============================================================================
+# v5.4.23 更新: 虚拟内存管理(菜单10)新增删除/swapfile：先检查可用内存够不够搬回已用部分，关闭成功后才删文件和开机挂载 (by Eric86777)
 # v5.4.22 更新: 纯IPv6机器保护(一键优化跳过禁用IPv6、Realm修复保留原监听)；cloudflared安装先下载到临时文件验证后再替换；Caddy安装按CPU架构选择下载包并在临时目录验证后安装 (by Eric86777)
 # v5.4.21 更新: 修复旧版官方安装(无xray账号、服务以nobody运行、日志属nobody)的Xray卸载被“专用 xray 账号不存在”拦住 (by Eric86777)
 # v5.4.20 更新: 功能3提速与修复：tcp_notsent_lowat恢复内核默认(长距离起步提速)；缓冲区按内存封顶并设置tcp_mem；tcp_rmem起步值改回131072；内核不支持的参数自动注释；多队列网卡保留mq；修复功能3与菜单33端口限速互相覆盖 (by Eric86777)
 # v5.4.19 更新: Xray安装/更新(菜单13→1/11)可选版本：默认稳定版v26.3.27，可选官方最新版并提示客户端要求、需确认；已装更新版本时默认保持，可降回稳定版 (by Eric86777)
-# v5.4.18 更新: 修复新机Xray安装被目录权限误拦(750 root:xray 按实际运行账号判断穿越)；Xray核心默认固定v26.3.27，XRAY_VERSION_OVERRIDE可覆盖 (by Eric86777)
 
-SCRIPT_VERSION="5.4.22"
-SCRIPT_LAST_UPDATE="纯IPv6保护与安装校验"
+SCRIPT_VERSION="5.4.23"
+SCRIPT_LAST_UPDATE="虚拟内存可删除"
 #=============================================================================
 
 #=============================================================================
@@ -495,6 +495,111 @@ add_swap() {
     echo -e "${gl_lv}虚拟内存大小已调整为 ${new_swap}MB${gl_bai}"
 }
 
+remove_swap() {
+    local swap_file="/swapfile"
+    local swap_active=0 swap_used_kb=0 swap_size_kb=0 mem_avail_kb file_mb=0 fstab_has=0 alpine_has=0
+    local swap_margin_kb=65536  # swapoff 后至少给系统留 64MB 可用内存
+
+    echo -e "${gl_kjlan}=== 删除虚拟内存（仅管理 /swapfile） ===${gl_bai}"
+    echo ""
+
+    # 收集现状：是否在用、是否有文件、fstab/Alpine 开机项是否残留
+    if awk -v f="$swap_file" 'NR>1 && $1 == f { found=1 } END { exit !found }' /proc/swaps 2>/dev/null; then
+        swap_active=1
+        swap_size_kb=$(awk -v f="$swap_file" 'NR>1 && $1 == f { print $3; exit }' /proc/swaps)
+        swap_used_kb=$(awk -v f="$swap_file" 'NR>1 && $1 == f { print $4; exit }' /proc/swaps)
+    fi
+    if [ -f "$swap_file" ] && [ ! -L "$swap_file" ]; then
+        file_mb=$(du -m "$swap_file" 2>/dev/null | awk '{print $1}')
+    fi
+    grep -Eq "^[[:space:]]*${swap_file}[[:space:]]" /etc/fstab 2>/dev/null && fstab_has=1
+    [ -f /etc/local.d/swap.start ] && grep -qx "nohup swapon ${swap_file}" /etc/local.d/swap.start 2>/dev/null && alpine_has=1
+
+    if [ "$swap_active" -eq 0 ] && [ ! -e "$swap_file" ] && [ ! -L "$swap_file" ] && [ "$fstab_has" -eq 0 ] && [ "$alpine_has" -eq 0 ]; then
+        echo -e "${gl_huang}未检测到 /swapfile，无需删除${gl_bai}"
+        return 0
+    fi
+    if [ -L "$swap_file" ] || { [ -e "$swap_file" ] && [ ! -f "$swap_file" ]; }; then
+        echo -e "${gl_hong}❌ /swapfile 不是普通文件（可能是链接或目录），为安全起见不处理，请手动检查${gl_bai}"
+        return 1
+    fi
+
+    if [ "$swap_active" -eq 1 ]; then
+        echo -e "  /swapfile 大小: ${gl_huang}$(( (swap_size_kb + 512) / 1024 ))MB${gl_bai}，已用: ${gl_huang}$(( (swap_used_kb + 512) / 1024 ))MB${gl_bai}"
+    elif [ -f "$swap_file" ]; then
+        echo -e "  /swapfile 未启用，文件占用磁盘: ${gl_huang}${file_mb:-0}MB${gl_bai}"
+    else
+        echo -e "  /swapfile 文件已不存在，仅清理开机挂载残留"
+    fi
+    echo ""
+
+    # 安全检查：swapoff 要把已用的部分搬回物理内存，可用内存不够会卡死或触发 OOM
+    if [ "$swap_active" -eq 1 ] && [ "${swap_used_kb:-0}" -gt 0 ]; then
+        mem_avail_kb=$(awk '/^MemAvailable:/ {print $2; exit}' /proc/meminfo 2>/dev/null)
+        if ! [[ "$mem_avail_kb" =~ ^[0-9]+$ ]]; then
+            echo -e "${gl_hong}❌ 无法读取当前可用内存，为安全起见不删除${gl_bai}"
+            return 1
+        fi
+        if [ $((swap_used_kb + swap_margin_kb)) -gt "$mem_avail_kb" ]; then
+            echo -e "${gl_hong}❌ 可用内存不足，不能删除${gl_bai}"
+            echo "  虚拟内存已用 $(( (swap_used_kb + 512) / 1024 ))MB，当前可用物理内存 $(( mem_avail_kb / 1024 ))MB"
+            echo "  关闭虚拟内存需要把已用部分搬回物理内存（并预留 $((swap_margin_kb / 1024))MB），强行关闭可能卡死或触发 OOM"
+            echo "  请先停掉占内存的程序后再试"
+            return 1
+        fi
+    fi
+
+    read -e -p "$(echo -e "${gl_huang}确认删除 /swapfile？(Y/N): ${gl_bai}")" confirm
+    case "$confirm" in
+        [Yy]) ;;
+        *)
+            echo "已取消"
+            return 1
+            ;;
+    esac
+    echo ""
+
+    if [ "$swap_active" -eq 1 ]; then
+        echo "正在关闭虚拟内存（已用部分会搬回内存，可能需要一点时间）..."
+        if ! swapoff "$swap_file" 2>/dev/null || awk -v f="$swap_file" 'NR>1 && $1 == f { found=1 } END { exit !found }' /proc/swaps 2>/dev/null; then
+            echo -e "${gl_hong}❌ 关闭虚拟内存失败（容器类 VPS 可能不允许 swapoff），未做任何删除${gl_bai}"
+            return 1
+        fi
+        echo -e "${gl_lv}✅ 已关闭${gl_bai}"
+    fi
+
+    if [ "$fstab_has" -eq 1 ]; then
+        cp -p /etc/fstab "/etc/fstab.bak.swap-$(date +%Y%m%d%H%M%S)" 2>/dev/null
+        if sed -i "\|^[[:space:]]*${swap_file}[[:space:]]|d" /etc/fstab; then
+            echo -e "${gl_lv}✅ 已从 /etc/fstab 移除开机挂载${gl_bai}"
+        else
+            echo -e "${gl_huang}⚠️  /etc/fstab 修改失败，请手动删除其中 /swapfile 那一行${gl_bai}"
+        fi
+    fi
+
+    if [ "$alpine_has" -eq 1 ]; then
+        rm -f /etc/local.d/swap.start && echo -e "${gl_lv}✅ 已移除 Alpine 开机启用脚本${gl_bai}"
+    fi
+
+    if [ -f "$swap_file" ]; then
+        if rm -f "$swap_file"; then
+            echo -e "${gl_lv}✅ 已删除 /swapfile，释放磁盘约 ${file_mb:-0}MB${gl_bai}"
+        else
+            echo -e "${gl_hong}❌ 删除 /swapfile 文件失败，请手动执行 rm -f /swapfile${gl_bai}"
+            return 1
+        fi
+    fi
+
+    echo ""
+    echo -e "当前虚拟内存: ${gl_huang}$(free -m | awk 'NR==3{print $2}')MB${gl_bai}"
+    if awk 'NR>1 { found=1 } END { exit !found }' /proc/swaps 2>/dev/null; then
+        echo -e "${gl_zi}提示: 系统中还有其他虚拟内存（如 /dev/ 分区或 zram），本脚本不处理${gl_bai}"
+    fi
+    echo ""
+    echo -e "${gl_zi}注意: 内存小于 2GB 的机器，以后重跑功能3或一键优化、安装 XanMod 内核时，脚本会建议或自动重新创建虚拟内存${gl_bai}"
+    return 0
+}
+
 calculate_optimal_swap() {
     # 获取物理内存（MB）
     local mem_total=$(free -m | awk 'NR==2{print $2}')
@@ -600,6 +705,7 @@ manage_swap() {
         echo "2. 分配 2048M (2GB) - 固定配置"
         echo "3. 分配 4096M (4GB) - 固定配置"
         echo "4. 智能计算推荐值 - 自动计算最佳配置"
+        echo "5. 删除虚拟内存 - 释放磁盘空间"
         echo "0. 返回主菜单"
         echo "------------------------------------------------"
         read -e -p "请输入选择: " choice
@@ -622,6 +728,10 @@ manage_swap() {
                 if [ $? -eq 0 ]; then
                     break_end
                 fi
+                ;;
+            5)
+                remove_swap
+                break_end
                 ;;
             0)
                 return
