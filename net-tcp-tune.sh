@@ -8,14 +8,14 @@
 # 1. 正式版本迭代时修改 SCRIPT_VERSION，并更新版本备注（保留最新5条）
 # 2. 临时热修/不发版时只修改 SCRIPT_LAST_UPDATE，用于快速识别脚本是否已更新
 #=============================================================================
+# v5.4.24 更新: 虚拟内存创建先查剩余空间、btrfs用mkswapfile/禁用写时复制，swapon失败不再写开机挂载也不再报成功；speedtest下载没有wget时改用curl (by Eric86777)
 # v5.4.23 更新: 虚拟内存管理(菜单10)新增删除/swapfile：先检查可用内存够不够搬回已用部分，关闭成功后才删文件和开机挂载 (by Eric86777)
 # v5.4.22 更新: 纯IPv6机器保护(一键优化跳过禁用IPv6、Realm修复保留原监听)；cloudflared安装先下载到临时文件验证后再替换；Caddy安装按CPU架构选择下载包并在临时目录验证后安装 (by Eric86777)
 # v5.4.21 更新: 修复旧版官方安装(无xray账号、服务以nobody运行、日志属nobody)的Xray卸载被“专用 xray 账号不存在”拦住 (by Eric86777)
 # v5.4.20 更新: 功能3提速与修复：tcp_notsent_lowat恢复内核默认(长距离起步提速)；缓冲区按内存封顶并设置tcp_mem；tcp_rmem起步值改回131072；内核不支持的参数自动注释；多队列网卡保留mq；修复功能3与菜单33端口限速互相覆盖 (by Eric86777)
-# v5.4.19 更新: Xray安装/更新(菜单13→1/11)可选版本：默认稳定版v26.3.27，可选官方最新版并提示客户端要求、需确认；已装更新版本时默认保持，可降回稳定版 (by Eric86777)
 
-SCRIPT_VERSION="5.4.23"
-SCRIPT_LAST_UPDATE="虚拟内存可删除"
+SCRIPT_VERSION="5.4.24"
+SCRIPT_LAST_UPDATE="btrfs虚拟内存修复"
 #=============================================================================
 
 #=============================================================================
@@ -427,25 +427,127 @@ check_disk_space() {
     fi
 }
 
+# 下载文件：优先 curl，没有再用 wget（精简镜像常常只带其中一个）
+download_file() {
+    local url=$1
+    local output=$2
+
+    if command -v curl &>/dev/null; then
+        curl -fsSL --connect-timeout 10 --retry 2 --retry-delay 1 -o "$output" "$url"
+    elif command -v wget &>/dev/null; then
+        wget -q --timeout=30 --tries=3 -O "$output" "$url"
+    else
+        echo -e "${gl_hong}错误: 系统中没有 curl 或 wget，无法下载${gl_bai}" >&2
+        return 1
+    fi
+}
+
+# 创建并启用 /swapfile（不改 fstab）。成功返回 0；失败会清掉半成品文件并返回 1
+create_swapfile() {
+    local size_mb=$1
+    local swap_file="/swapfile"
+    local swap_dir fs_type avail_mb need_mb actual_bytes
+
+    swap_dir=$(dirname "$swap_file")
+    fs_type=$(findmnt -no FSTYPE -T "$swap_dir" 2>/dev/null | head -n1)
+    avail_mb=$(df -Pm "$swap_dir" 2>/dev/null | awk 'NR==2{print $4}')
+    need_mb=$((size_mb + 100))   # 留 100MB 余量，避免把根分区写满
+
+    if [ -z "$avail_mb" ] || ! [[ "$avail_mb" =~ ^[0-9]+$ ]]; then
+        echo -e "${gl_hong}❌ 无法读取 ${swap_dir} 的剩余空间，已跳过创建虚拟内存${gl_bai}" >&2
+        return 1
+    fi
+    if [ "$avail_mb" -lt "$need_mb" ]; then
+        echo -e "${gl_hong}❌ 磁盘剩余空间不足：需要约 ${need_mb}MB（${size_mb}MB + 100MB 余量），当前只剩 ${avail_mb}MB${gl_bai}" >&2
+        echo -e "${gl_huang}   已跳过创建虚拟内存。可在菜单 10 选更小的大小，或扩容系统盘后再试${gl_bai}" >&2
+        return 1
+    fi
+
+    rm -f "$swap_file"
+
+    if [ "$fs_type" = "btrfs" ]; then
+        # btrfs 上的 swap 文件必须关闭写时复制和压缩，普通 fallocate/dd 建出来的 swapon 会报 Invalid argument
+        if btrfs filesystem mkswapfile --help &>/dev/null; then
+            if ! btrfs filesystem mkswapfile --size "${size_mb}m" "$swap_file" >/dev/null 2>&1; then
+                rm -f "$swap_file"
+                echo -e "${gl_hong}❌ btrfs 创建 swap 文件失败${gl_bai}" >&2
+                return 1
+            fi
+        else
+            # 旧版 btrfs-progs 没有 mkswapfile：先建空文件设 +C（禁用写时复制，也就不压缩），再预分配
+            touch "$swap_file" && chattr +C "$swap_file" 2>/dev/null
+            if ! lsattr "$swap_file" 2>/dev/null | awk '{print $1}' | grep -q 'C'; then
+                rm -f "$swap_file"
+                echo -e "${gl_hong}❌ 无法给 swap 文件关闭写时复制（chattr +C），btrfs 上不能这样创建 swap${gl_bai}" >&2
+                return 1
+            fi
+            if ! fallocate -l $((size_mb * 1024 * 1024)) "$swap_file" 2>/dev/null; then
+                rm -f "$swap_file"
+                echo -e "${gl_hong}❌ 预分配 swap 文件失败${gl_bai}" >&2
+                return 1
+            fi
+            chmod 600 "$swap_file"
+            if ! mkswap "$swap_file" >/dev/null 2>&1; then
+                rm -f "$swap_file"
+                echo -e "${gl_hong}❌ mkswap 失败${gl_bai}" >&2
+                return 1
+            fi
+        fi
+    else
+        if ! fallocate -l $((size_mb * 1024 * 1024)) "$swap_file" 2>/dev/null; then
+            rm -f "$swap_file"
+            if ! dd if=/dev/zero of="$swap_file" bs=1M count="$size_mb" status=none 2>/dev/null; then
+                rm -f "$swap_file"
+                echo -e "${gl_hong}❌ 创建 swap 文件失败${gl_bai}" >&2
+                return 1
+            fi
+        fi
+        chmod 600 "$swap_file"
+        if ! mkswap "$swap_file" >/dev/null 2>&1; then
+            rm -f "$swap_file"
+            echo -e "${gl_hong}❌ mkswap 失败${gl_bai}" >&2
+            return 1
+        fi
+    fi
+
+    chmod 600 "$swap_file"
+    actual_bytes=$(stat -c %s "$swap_file" 2>/dev/null || echo 0)
+    if [ "$actual_bytes" -lt $((size_mb * 1024 * 1024)) ]; then
+        rm -f "$swap_file"
+        echo -e "${gl_hong}❌ swap 文件大小不对（只有 $((actual_bytes / 1024 / 1024))MB），已删除${gl_bai}" >&2
+        return 1
+    fi
+
+    if ! swapon "$swap_file" 2>/dev/null; then
+        rm -f "$swap_file"
+        echo -e "${gl_hong}❌ swapon 启用失败（文件系统: ${fs_type:-未知}），已删除 swap 文件${gl_bai}" >&2
+        return 1
+    fi
+
+    # 以内核实际挂上的为准，不以命令返回值为准
+    if ! awk -v f="$swap_file" 'NR>1 && $1==f {found=1} END{exit !found}' /proc/swaps; then
+        swapoff "$swap_file" 2>/dev/null
+        rm -f "$swap_file"
+        echo -e "${gl_hong}❌ swap 未出现在 /proc/swaps 中，已删除 swap 文件${gl_bai}" >&2
+        return 1
+    fi
+
+    return 0
+}
+
 check_swap() {
     local swap_total=$(free -m | awk 'NR==3{print $2}')
 
     if [ "$swap_total" -eq 0 ]; then
         echo -e "${gl_huang}检测到无虚拟内存，正在创建 1G SWAP...${gl_bai}"
-        if fallocate -l $((1025 * 1024 * 1024)) /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=1025 2>/dev/null; then
-            chmod 600 /swapfile
-            mkswap /swapfile > /dev/null 2>&1
-            if swapon /swapfile 2>/dev/null; then
-                # 防止重复写入 fstab
-                if ! grep -q '/swapfile' /etc/fstab 2>/dev/null; then
-                    echo '/swapfile none swap sw 0 0' >> /etc/fstab
-                fi
-                echo -e "${gl_lv}虚拟内存创建成功${gl_bai}"
-            else
-                echo -e "${gl_huang}⚠️  SWAP 激活失败，但不影响安装${gl_bai}"
+        if create_swapfile 1024; then
+            # 防止重复写入 fstab
+            if ! grep -Eq '^[[:space:]]*/swapfile[[:space:]]' /etc/fstab 2>/dev/null; then
+                echo '/swapfile none swap sw 0 0' >> /etc/fstab
             fi
+            echo -e "${gl_lv}虚拟内存创建成功${gl_bai}"
         else
-            echo -e "${gl_huang}⚠️  SWAP 文件创建失败，但不影响安装${gl_bai}"
+            echo -e "${gl_huang}⚠️  SWAP 未创建，但不影响安装${gl_bai}"
         fi
     fi
 }
@@ -474,25 +576,30 @@ add_swap() {
     rm -f /swapfile
     
     echo "正在创建 ${new_swap}MB 虚拟内存..."
-    
-    # 创建新的 swap 分区
-    fallocate -l $(( (new_swap + 1) * 1024 * 1024 )) /swapfile || dd if=/dev/zero of=/swapfile bs=1M count=$((new_swap + 1))
-    chmod 600 /swapfile
-    mkswap /swapfile > /dev/null 2>&1
-    swapon /swapfile
-    
+
+    if ! create_swapfile "$new_swap"; then
+        # 旧 /swapfile 已删，开机挂载项也一起清掉，免得每次开机挂一个不存在的文件
+        sed -i '\|^[[:space:]]*/swapfile[[:space:]]|d' /etc/fstab 2>/dev/null
+        if [ -f /etc/local.d/swap.start ] && grep -qx "nohup swapon /swapfile" /etc/local.d/swap.start 2>/dev/null; then
+            rm -f /etc/local.d/swap.start
+        fi
+        echo -e "${gl_hong}虚拟内存未配置（当前没有 /swapfile）${gl_bai}"
+        return 1
+    fi
+
     # 更新 /etc/fstab
-    sed -i '/\/swapfile/d' /etc/fstab
+    sed -i '\|^[[:space:]]*/swapfile[[:space:]]|d' /etc/fstab
     echo "/swapfile swap swap defaults 0 0" >> /etc/fstab
-    
+
     # Alpine Linux 特殊处理
     if [ -f /etc/alpine-release ]; then
         echo "nohup swapon /swapfile" > /etc/local.d/swap.start
         chmod +x /etc/local.d/swap.start
         rc-update add local 2>/dev/null
     fi
-    
+
     echo -e "${gl_lv}虚拟内存大小已调整为 ${new_swap}MB${gl_bai}"
+    return 0
 }
 
 remove_swap() {
@@ -2521,7 +2628,7 @@ detect_bandwidth() {
                 esac
                 
                 cd /tmp && \
-                wget -q "$download_url" -O speedtest.tgz && \
+                download_file "$download_url" speedtest.tgz && \
                 tar -xzf speedtest.tgz && \
                 mv speedtest /usr/local/bin/ && \
                 rm -f speedtest.tgz
@@ -2699,7 +2806,7 @@ detect_bandwidth() {
                 esac
                 
                 cd /tmp && \
-                wget -q "$download_url" -O speedtest.tgz && \
+                download_file "$download_url" speedtest.tgz && \
                 tar -xzf speedtest.tgz && \
                 mv speedtest /usr/local/bin/ && \
                 rm -f speedtest.tgz
@@ -3302,9 +3409,13 @@ check_and_suggest_swap() {
             echo ""
             echo -e "${gl_lv}开始配置虚拟内存...${gl_bai}"
             echo ""
-            add_swap "$recommended_swap"
-            echo ""
-            echo -e "${gl_lv}✅ 虚拟内存配置完成！${gl_bai}"
+            if add_swap "$recommended_swap"; then
+                echo ""
+                echo -e "${gl_lv}✅ 虚拟内存配置完成！${gl_bai}"
+            else
+                echo ""
+                echo -e "${gl_huang}⚠️  虚拟内存没有配置成功（原因见上方），不影响后面的 BBR 优化${gl_bai}"
+            fi
             echo ""
             echo -e "${gl_zi}继续执行 BBR 优化配置...${gl_bai}"
             sleep 2
@@ -7062,11 +7173,7 @@ run_speedtest() {
             }
             
             echo "正在下载..."
-            if [ "$cpu_arch" = "aarch64" ]; then
-                curl -Lo "$tarball_name" "$download_url"
-            else
-                wget -q "$download_url"
-            fi
+            download_file "$download_url" "$tarball_name"
             
             if [ $? -ne 0 ]; then
                 echo -e "${gl_hong}下载失败！${gl_bai}"
