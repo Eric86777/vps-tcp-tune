@@ -224,6 +224,16 @@ exit "$result"
         self.assertEqual(forwarded, ["stop xray", "start snell.service", "enable xray"])
         self.assertEqual(CONFIG.stat().st_uid, pwd.getpwnam("nobody").pw_uid)
 
+    def test_stop_of_nonexistent_unit_is_skipped(self):
+        # Official installer greps "xray" in unit files, so another service such as
+        # xray-node makes it stop a default unit that does not exist.
+        self.env["TEST_LOADED"] = "not-found"
+        result = self.installer("systemctl stop xray.service\nsystemctl stop xray.service xray@one.service")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        forwarded = [line for line in self.calls.read_text().splitlines() if not line.startswith("show ")]
+        self.assertEqual(forwarded, [])
+        self.assertEqual(CONFIG.read_bytes(), self.original)
+
     def test_invalid_dynamic_or_unloaded_identity_prevents_start(self):
         for user, loaded, dynamic in (("missing-xray-user", "loaded", "no"),
                                       ("bad user", "loaded", "no"),

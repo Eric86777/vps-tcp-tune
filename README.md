@@ -1,10 +1,10 @@
-# BBR v3 优化脚本 - Ultimate Edition v5.4.24
+# BBR v3 优化脚本 - Ultimate Edition v5.4.25
 
 **XanMod 内核 + BBR v3 + 全方位 VPS 管理工具集**
 
 一键安装 XanMod 内核，启用 BBR v3 拥塞控制，集成 33 项实用功能，优化你的 VPS 服务器。
 
-> **最新版本 v5.4.24**：修复 1G 小硬盘和 btrfs 机器上虚拟内存创建失败却显示成功的问题，测速在没有 wget 的系统上也能安装。
+> **最新版本 v5.4.25**：修复机器上已经有 xray 程序（比如别的服务装的）时，安装 VLESS/SS 报"Xray 服务尚未加载"失败的问题。
 
 ---
 
