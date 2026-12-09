@@ -8,14 +8,14 @@
 # 1. 正式版本迭代时修改 SCRIPT_VERSION，并更新版本备注（保留最新5条）
 # 2. 临时热修/不发版时只修改 SCRIPT_LAST_UPDATE，用于快速识别脚本是否已更新
 #=============================================================================
+# v5.4.25 更新: 修复机器上已有同版本 xray 程序(如别的服务装的)但没有官方 xray.service 时，安装 VLESS/SS 报"Xray 服务尚未加载"：自动强制安装补齐服务和 xray 账号，安装器误停不存在的服务时跳过 (by Eric86777)
 # v5.4.24 更新: 虚拟内存创建先查剩余空间、btrfs用mkswapfile/禁用写时复制，swapon失败不再写开机挂载也不再报成功；speedtest下载没有wget时改用curl (by Eric86777)
 # v5.4.23 更新: 虚拟内存管理(菜单10)新增删除/swapfile：先检查可用内存够不够搬回已用部分，关闭成功后才删文件和开机挂载 (by Eric86777)
 # v5.4.22 更新: 纯IPv6机器保护(一键优化跳过禁用IPv6、Realm修复保留原监听)；cloudflared安装先下载到临时文件验证后再替换；Caddy安装按CPU架构选择下载包并在临时目录验证后安装 (by Eric86777)
 # v5.4.21 更新: 修复旧版官方安装(无xray账号、服务以nobody运行、日志属nobody)的Xray卸载被“专用 xray 账号不存在”拦住 (by Eric86777)
-# v5.4.20 更新: 功能3提速与修复：tcp_notsent_lowat恢复内核默认(长距离起步提速)；缓冲区按内存封顶并设置tcp_mem；tcp_rmem起步值改回131072；内核不支持的参数自动注释；多队列网卡保留mq；修复功能3与菜单33端口限速互相覆盖 (by Eric86777)
 
-SCRIPT_VERSION="5.4.24"
-SCRIPT_LAST_UPDATE="btrfs虚拟内存修复"
+SCRIPT_VERSION="5.4.25"
+SCRIPT_LAST_UPDATE="已有xray程序时安装修复"
 #=============================================================================
 
 #=============================================================================
@@ -12913,7 +12913,9 @@ run_xinchendahai_xray() {
 
 # ==============================================================================
 # Xray VLESS-Reality & Shadowsocks 2022 多功能管理脚本
-# 版本: Final v2.9.9
+# 版本: Final v2.9.10
+# 更新日志 (v2.9.10):
+# - 已有同版本 xray 程序(如别的服务装的)但没有官方 xray.service 时强制安装补齐服务和 xray 账号；官方安装器要停的服务不存在时跳过。
 # 更新日志 (v2.9.9):
 # - 卸载兼容 2026-10-18 前官方安装器的旧布局：无 xray 账号时，已加载服务为 User=nobody 才认 nobody 所有的日志。
 # 更新日志 (v2.9.8):
@@ -12932,16 +12934,13 @@ run_xinchendahai_xray() {
 # 更新日志 (v2.9.4):
 # - 卸载使用内置事务、固定路径和 Snell 基线核验，不联网、不删除公共模板。
 # - 增加恢复入口；菜单预检查不自动安装依赖。
-# 更新日志 (v2.9.3):
-# - [修复] 兼容 Xray x25519 的 Private key/Public key 与 PrivateKey/PublicKey 输出格式
-# - [修复] 避免 Reality 密钥对解析为空导致新增 VLESS 失败
 # ==============================================================================
 
 # --- Shell 严格模式 ---
 set -euo pipefail
 
 # --- 全局常量 ---
-readonly XRAY_SCRIPT_VERSION="Final v2.9.9"
+readonly XRAY_SCRIPT_VERSION="Final v2.9.10"
 readonly xray_config_path="/usr/local/etc/xray/config.json"
 readonly xray_binary_path="/usr/local/bin/xray"
 readonly xray_root_home="$(getent passwd 0 | cut -d: -f6)"
@@ -13638,6 +13637,18 @@ execute_official_script() {
                         printf '%s\n' 'Xray 启停目标不明确，安装器未继续。' >&2; return 1;
                     }
                 done
+                # 官方安装器用 grep -w xray 判断"已在运行"，会把 xray-node 这类别的服务
+                # 和它们的 xray 进程误认成自己的，进而去停根本不存在的 xray.service。
+                # 不存在的服务没有可停的业务，跳过它们，其余目标照常校验。
+                if [ "$action" = stop ]; then
+                    local -a existing_targets=()
+                    for argument in "${@:2}"; do
+                        [ "$(command systemctl show "$argument" --property=LoadState --value 2>/dev/null)" = not-found ] && continue
+                        existing_targets+=("$argument")
+                    done
+                    [ "${#existing_targets[@]}" -gt 0 ] || return 0
+                    set -- stop "${existing_targets[@]}"
+                fi
                 for argument in "${@:2}"; do
                     if [ "$action" = stop ]; then
                         xray_sync_existing_config_owner "$argument" --check || return 1
@@ -13679,6 +13690,13 @@ run_core_install() {
         info "正在下载并安装 Xray 核心（版本 ${target_version#v}）..."
     else
         info "正在下载并安装 Xray 核心（官方最新版）..."
+    fi
+    # /usr/local/bin/xray 已存在（例如别的服务装的）但没有官方 xray.service 时，
+    # 官方安装器发现版本相同会直接退出，不注册服务、不建 xray 账号，后面写配置必然失败。
+    # 这种情况强制安装，让服务文件和账号补齐。
+    if [[ -e /usr/local/bin/xray ]] &&
+       [ "$(systemctl show xray.service --property=LoadState --value 2>/dev/null)" != loaded ]; then
+        install_action="$install_action --force"
     fi
     # Explicit installation owns this target even before the official installer
     # enables it. Install the guard before any installer-triggered start.
